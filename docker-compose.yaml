@@ -16,7 +16,7 @@ services:
       - odoo-network
 
   odoo:
-    image: odoo:17.0
+    image: odoo:16.0
     container_name: odoo-erp
     depends_on:
       - odoo_db

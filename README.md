@@ -1,7 +1,7 @@
 # odoo_integration_futurekawa
 
 Module d'intégration entre le **backend central siège** (`backend_futurekawa`) et
-**Odoo 17.0 Community**, pour que la Direction Commerciale et la Direction Qualité
+**Odoo 16.0 Community**, pour que la Direction Commerciale et la Direction Qualité
 disposent d'une vision unifiée des lots de café vert (stock, statut qualité,
 alertes) directement dans l'ERP.
 
@@ -14,7 +14,7 @@ et pousse les données vers Odoo via XML-RPC.
 - Réplique chaque lot FutureKawa dans Odoo comme un `stock.lot` traçable.
 - **Remonte en sens inverse** les corrections saisies dans l'ERP (exploitation, entrepôt,
   date de stockage), avec arbitrage par horodatage — voir ci-dessous.
-- Synchronise le statut du lot (`conforme` / `en_alerte` / `perime`).
+- Synchronise le statut du lot (`ok` / `in_alert` / `expired`).
 - Poste une note dans le chatter du lot à chaque alerte qualité, et planifie une
   activité Odoo pour les cas sévères (lot périmé, mesure "critique").
 - Tourne en boucle périodique (robuste aux coupures réseau ponctuelles d'un pays)
@@ -36,6 +36,11 @@ Seul un **addon Odoo minimal** (`odoo_addon/x_futurekawa_stock/`) reste nécessa
 dans les deux approches : Odoo n'a pas nativement de champs pour stocker le pays
 d'origine, le statut qualité FutureKawa ou les dernières mesures IoT. Cet addon
 n'ajoute aucun nouveau modèle, seulement des champs sur `stock.lot`.
+
+L'addon est livré dans l'image `ghcr.io/plusdefritesalacantine/odoo_futurekawa`
+(`odoo:16.0` + `odoo_addon/`), construite par la CI de ce dépôt. Le job `deploy`
+redémarre Odoo sur cette image puis installe/met à jour le module dans `odoo_db`
+(`odoo -i x_futurekawa_stock -u x_futurekawa_stock --stop-after-init`).
 
 ## Les deux sens de synchronisation
 
@@ -67,18 +72,18 @@ Fonctions concernées, toutes pures et testables sans Odoo :
 
 | Donnée FutureKawa | Champ Odoo | Type |
 |---|---|---|
-| `pays` + `id` du lot | `name` et `x_futurekawa_lot_id` (`"{pays}:{id}"`) | Char (clé métier unique) |
+| `country.id` + `batch.id` | `name` et `x_futurekawa_lot_id` (`"<id pays>:<id lot>"`, ex. `1:7`) | Char (clé métier unique) |
 | — | `product_id` | Many2one vers un produit unique "café vert" (`default_code=CAFE-VERT`), commun aux 3 pays ; le pays est porté par les champs custom, pas par des variantes de produit |
-| `pays` | `x_futurekawa_pays` | Selection |
-| `exploitation` | `x_futurekawa_exploitation` | Char |
-| `entrepot_id` | `x_futurekawa_entrepot_id` | Char |
-| `date_stockage` | `x_futurekawa_date_stockage` | Date |
-| `statut` (conforme/perime) + alertes actives | `x_futurekawa_statut` (conforme/en_alerte/perime) | Selection — `en_alerte` est calculé par ce module, `api_futurekawa` ne connaît que conforme/perime |
+| `country.name` | `x_futurekawa_pays` | Char (affichage seulement) |
+| `farm.name` | `x_futurekawa_exploitation` | Char |
+| `warehouse_id` | `x_futurekawa_entrepot_id` | Char |
+| `storage_date` | `x_futurekawa_date_stockage` | Datetime |
+| `status` (ok/expired) + alertes ouvertes | `x_futurekawa_statut` (ok/in_alert/expired) | Selection — `in_alert` est calculé par ce module (au moins une alerte ouverte sur le lot) |
 | dernière mesure hors seuil de l'entrepôt | `x_futurekawa_derniere_temperature`, `x_futurekawa_derniere_humidite`, `x_futurekawa_derniere_mesure_le` | Float / Float / Datetime — uniquement renseignés quand l'entrepôt a une alerte active (voir Limites connues) |
 | alerte (lot périmé ou mesure hors seuil) | note dans le chatter (`message_post`) | — |
 | alerte sévère (périmé ou mesure "critique") | activité planifiée (`activity_schedule`) | — |
 
-La clé métier `"{pays}:{id}"` (et non l'id brut) sert à la fois de `name` Odoo et de
+La clé métier `"<id pays>:<id lot>"` (et non l'id brut) sert à la fois de `name` Odoo et de
 recherche d'idempotence : `stock.lot` impose une contrainte unique
 `(product_id, company_id, name)`, et tous les lots partagent le même produit — deux
 pays produisant chacun un lot d'id brut identique collisionneraient sinon.
@@ -112,7 +117,7 @@ ajouté plus tard.
 ## Prérequis
 
 - Docker/Podman & Compose
-- Une instance Odoo 17.0 Community accessible (URL, base, utilisateur, clé API) — soit
+- Une instance Odoo 16.0 Community accessible (URL, base, utilisateur, clé API) — soit
   l'instance locale fournie par `docker-compose.yml` (services `odoo`/`odoo_db`, pour le
   développement et la démo), soit une instance déjà hébergée en production
 - Un produit Odoo créé au préalable avec `default_code=CAFE-VERT` (ou la valeur de
@@ -123,7 +128,7 @@ ajouté plus tard.
 
 ### Instance locale (fournie, dev/démo)
 
-`docker-compose.yml` démarre une instance Odoo 17.0 dédiée (`odoo` + sa base `odoo_db`)
+`docker-compose.yml` démarre une instance Odoo 16.0 dédiée (`odoo` + sa base `odoo_db`)
 et monte automatiquement `odoo_addon/` dans son addons-path (`/mnt/extra-addons`) —
 aucune copie manuelle nécessaire. Une seule commande initialise la base avec les
 modules requis et le module custom, sans passer par l'assistant web :
@@ -245,7 +250,7 @@ existants de `backend_futurekawa`.
 
 - `docker-compose.yml` suit le même format que les autres dépôts pour le service
   `odoo_integration_futurekawa` (`build: .`, `env_file: .env`, `restart: unless-stopped`).
-  Deux services complémentaires (`odoo`, `odoo_db`) fournissent une instance Odoo 17.0
+  Deux services complémentaires (`odoo`, `odoo_db`) fournissent une instance Odoo 16.0
   locale pour le dev/la démo — en production, ils seraient remplacés par l'URL/DB/API
   key d'une instance déjà hébergée (voir `.env.example`), sans changer ce service.
 - `.github/workflows/ci.yml` reproduit exactement le pipeline des 4 autres dépôts

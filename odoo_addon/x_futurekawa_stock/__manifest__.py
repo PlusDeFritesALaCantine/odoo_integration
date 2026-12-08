@@ -1,15 +1,12 @@
 {
     "name": "FutureKawa - Suivi IoT sur les lots",
-    "version": "17.0.1.0.0",
+    "version": "16.0.2.0.0",
     "category": "Inventory",
     "summary": "Champs de suivi FutureKawa (pays, statut qualité, dernières mesures IoT) sur les lots de stock",
     "description": """
-Ajoute à stock.lot les champs nécessaires à la synchronisation avec le SI FutureKawa
-(module d'intégration odoo_integration_futurekawa) : pays d'origine, entrepôt,
-statut qualité (conforme / en alerte / périmé) et dernières mesures température/humidité
-remontées par le module IoT. N'introduit aucun nouveau modèle : uniquement des champs
-additionnels sur stock.lot, plus mail.thread/mail.activity.mixin pour permettre au
-module d'intégration de poster des messages et planifier des activités sur les lots.
+Champs FutureKawa sur stock.lot, remplis par le service de synchronisation
+odoo_integration : clé <id pays>:<id lot>, pays, exploitation, entrepôt,
+date de stockage, statut qualité (ok / in_alert / expired) et dernières mesures.
 """,
     "author": "FutureKawa",
     "license": "LGPL-3",

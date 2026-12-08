@@ -129,6 +129,7 @@ jobs:
           driver: kubernetes
           driver-opts: |
             namespace=arc-runners
+            limits.memory=2Gi
 
       - name: Build and push image
         uses: docker/build-push-action@v6
@@ -141,6 +142,15 @@ jobs:
             ghcr.io/plusdefritesalacantine/odoo_integration:sha-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Build and push Odoo image (odoo:16.0 + addon x_futurekawa_stock)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./odoo_addon
+          push: true
+          tags: |
+            ghcr.io/plusdefritesalacantine/odoo_futurekawa:latest
+            ghcr.io/plusdefritesalacantine/odoo_futurekawa:sha-${{ github.sha }}
 
       - name: Trivy image scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
@@ -172,3 +182,6 @@ jobs:
           REPO_NAME=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]')
           ssh -i ~/.ssh/id_ed25519 moua@${{ secrets.SERVER_HOST }} "mkdir -p /home/moua/$REPO_NAME"
           scp -i ~/.ssh/id_ed25519 -r ./* moua@${{ secrets.SERVER_HOST }}:/home/moua/$REPO_NAME/
+          # Odoo runs odoo_futurekawa:latest (imagePullPolicy: Always): restart, then install
+          # or upgrade the addon in odoo_db (-i is a no-op once installed, -u applies changes).
+          ssh -i ~/.ssh/id_ed25519 moua@${{ secrets.SERVER_HOST }} "sudo k3s kubectl rollout restart deploy/odoo -n futurekawa-app && sudo k3s kubectl rollout status deploy/odoo -n futurekawa-app --timeout=300s && sudo k3s kubectl exec -n futurekawa-app deploy/odoo -- /entrypoint.sh odoo -d odoo_db -i x_futurekawa_stock -u x_futurekawa_stock --stop-after-init --no-http"

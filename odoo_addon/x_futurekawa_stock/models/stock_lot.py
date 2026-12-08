@@ -1,40 +1,31 @@
-from . import fields, models
+from odoo import fields, models
 
-PAYS_SELECTION = [
-    ("bresil", "Brésil"),
-    ("equateur", "Équateur"),
-    ("colombie", "Colombie"),
-]
-
+# Values written by the sync (app/mapping.py: compute_status).
 STATUT_SELECTION = [
-    ("conforme", "Conforme"),
-    ("en_alerte", "En alerte"),
-    ("perime", "Périmé"),
+    ("ok", "Conforme"),
+    ("in_alert", "En alerte"),
+    ("expired", "Périmé"),
 ]
 
 
 class StockLot(models.Model):
-    # Re-declaring mail.thread/mail.activity.mixin here is a no-op if stock.lot
-    # already has them on this instance, and guarantees message_post/activity_schedule
-    # work regardless of version/edition for the odoo_integration_futurekawa sync service.
-    # _name is required alongside a multi-value _inherit: without it Odoo defines a new
-    # model named after the Python class instead of extending stock.lot.
-    _name = "stock.lot"
-    _inherit = ["stock.lot", "mail.thread", "mail.activity.mixin"]
+    # stock.lot already inherits mail.thread and mail.activity.mixin in Odoo 16:
+    # the sync's message_post and mail.activity creation work as is.
+    _inherit = "stock.lot"
 
+    # Technical names kept from the fields first created by hand, so installing
+    # the module takes over the existing columns without moving any data.
     x_futurekawa_lot_id = fields.Char(
         string="Id FutureKawa",
         copy=False,
-        help="Clé métier '{pays}:{id}' utilisée par le module de synchronisation "
-        "pour retrouver ce lot de façon idempotente.",
+        index=True,
+        help="Clé '<id pays>:<id lot>' (ex. 1:7) qui relie ce lot au lot FutureKawa.",
     )
-    x_futurekawa_pays = fields.Selection(PAYS_SELECTION, string="Pays FutureKawa")
+    x_futurekawa_pays = fields.Char(string="Pays", help="Nom du pays, affichage seulement.")
     x_futurekawa_exploitation = fields.Char(string="Exploitation")
-    x_futurekawa_entrepot_id = fields.Char(string="Entrepôt")
-    x_futurekawa_date_stockage = fields.Date(string="Date de stockage")
-    x_futurekawa_statut = fields.Selection(
-        STATUT_SELECTION, string="Statut FutureKawa", default="conforme"
-    )
+    x_futurekawa_entrepot_id = fields.Char(string="Entrepôt (id)")
+    x_futurekawa_date_stockage = fields.Datetime(string="Date de stockage")
+    x_futurekawa_statut = fields.Selection(STATUT_SELECTION, string="Statut FutureKawa", default="ok")
     x_futurekawa_derniere_temperature = fields.Float(string="Dernière température (°C)")
     x_futurekawa_derniere_humidite = fields.Float(string="Dernière humidité (%)")
     x_futurekawa_derniere_mesure_le = fields.Datetime(string="Dernière mesure le")
@@ -47,19 +38,3 @@ class StockLot(models.Model):
             "Un lot avec cet identifiant FutureKawa existe déjà.",
         ),
     ]
-
-    def x_futurekawa_activity_schedule(self, act_type_xmlid, summary, note, user_id=None):
-        """Wrapper XML-RPC-safe autour de activity_schedule().
-
-        Le mixin natif mail.activity.mixin.activity_schedule() renvoie le recordset
-        mail.activity créé, que xmlrpc.client ne sait pas marshaller (seuls des types
-        Python simples passent par execute_kw) : un appel externe direct à
-        activity_schedule() échoue donc systématiquement avec
-        "cannot marshal <class 'odoo.api.mail.activity'> objects". Ce wrapper ne renvoie
-        que les ids (liste d'int), consommable par odoo_integration_futurekawa.
-        """
-        vals = {"user_id": user_id} if user_id else {}
-        activities = self.activity_schedule(
-            act_type_xmlid=act_type_xmlid, summary=summary, note=note, **vals
-        )
-        return activities.ids
