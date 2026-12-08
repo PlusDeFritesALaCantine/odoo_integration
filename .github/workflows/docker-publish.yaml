@@ -13,6 +13,10 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
   GITLEAKS_VERSION: "8.24.3"
+  # The post step of build-push-action only exports the build record/summary;
+  # it failed on the 8 Dec run and skipped the deploy (and left the builder behind).
+  DOCKER_BUILD_SUMMARY: "false"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
   secrets-scan:
