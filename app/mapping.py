@@ -1,200 +1,186 @@
-"""Transformation pure des données FutureKawa (lots + alertes) vers des valeurs Odoo.
+"""Pure transformation of FutureKawa data (batches + alerts) into Odoo values.
 
-Aucune fonction ici ne fait d'I/O (HTTP, XML-RPC) : entièrement testable sans mock,
-sur le même principe que app/services/alertes.py dans api_futurekawa.
+No I/O here (HTTP, XML-RPC): fully testable without mocks.
+
+The Odoo custom fields keep their historical (French) technical names
+(x_futurekawa_pays, x_futurekawa_exploitation…): renaming fields of a live Odoo
+would drop their data. Only the values follow the English FutureKawa model.
 """
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 
-def odoo_business_key(pays: str, lot_id: str) -> str:
-    """Clé métier unique tous pays confondus, utilisée comme name + x_futurekawa_lot_id.
+def country_slug(name: str) -> str:
+    """'Brazil' -> 'brazil'. Countries have no slug column: the Odoo key uses
+    the lower-cased country name."""
+    return (name or "").strip().lower()
 
-    stock.lot impose une contrainte native unique(product_id, company_id, name) :
-    comme tous les lots partagent le même produit "café vert", deux pays produisant
-    chacun un lot d'id brut identique (ex. les deux commencent à "L1") entreraient en
-    collision si `name` restait l'id brut. Préfixer par le pays l'évite.
+
+def odoo_business_key(slug: str, batch_id: int) -> str:
+    """Unique key across countries, used as stock.lot name + x_futurekawa_lot_id.
+
+    stock.lot enforces unique(product_id, company_id, name) and every batch
+    shares the same "green coffee" product: prefixing with the country keeps two
+    countries' batch #1 apart.
     """
-    return f"{pays}:{lot_id}"
+    return f"{slug}:{batch_id}"
+
+
+def decode_business_key(key: str) -> tuple[str, int] | None:
+    """'brazil:1' -> ('brazil', 1). None if the key is not usable."""
+    slug, sep, raw_id = (key or "").partition(":")
+    if not sep or not slug or not raw_id.isdigit():
+        return None
+    return slug, int(raw_id)
 
 
 @dataclass
 class AlertIndex:
-    """Index des alertes actives d'un pays, construit une fois par cycle de synchro."""
-
-    expired_lot_ids: dict[str, str] = field(default_factory=dict)
-    """lot_id -> raison (lot périmé, cf. api_futurekawa lots_problematiques)."""
-
-    entrepot_alerts: dict[str, tuple[str, str, dict]] = field(default_factory=dict)
-    """entrepot_id -> (raison, severite, mesure_dict), cf. mesures_hors_seuil."""
+    """Active alerts of one country, built once per sync cycle."""
+    expired_batch_ids: dict[int, str] = field(default_factory=dict)
+    """batch id -> reason."""
+    warehouse_alerts: dict[int, tuple[str, str, dict]] = field(default_factory=dict)
+    """warehouse id -> (reason, severity, measurement dict)."""
 
 
-def index_alertes(alertes: dict) -> AlertIndex:
-    """Construit un AlertIndex à partir de la réponse AlertesResponse de l'API pays."""
+def index_alerts(alerts: dict) -> AlertIndex:
+    """Builds an AlertIndex from the country API's GET /alerts response."""
     idx = AlertIndex()
-    for item in alertes.get("lots_problematiques", []):
-        idx.expired_lot_ids[item["lot"]["id"]] = item["raison"]
-    for item in alertes.get("mesures_hors_seuil", []):
-        mesure = item["mesure"]
-        idx.entrepot_alerts[mesure["entrepot_id"]] = (item["raison"], item["severite"], mesure)
+    for item in alerts.get("problematic_batches", []):
+        idx.expired_batch_ids[item["batch"]["id"]] = item["reason"]
+    for item in alerts.get("out_of_range_measurements", []):
+        measurement = item["measurement"]
+        warehouse_id = (measurement.get("sensor") or {}).get("warehouse_id")
+        if warehouse_id is not None:
+            idx.warehouse_alerts[warehouse_id] = (item["reason"], item["severity"], measurement)
     return idx
 
 
-def compute_statut(lot: dict, idx: AlertIndex) -> str:
-    """"en_alerte" n'existe pas comme statut brut côté api_futurekawa (juste conforme/perime) :
-    il est dérivé ici de la présence du lot/entrepôt dans les alertes actives."""
-    if lot["id"] in idx.expired_lot_ids:
-        return "perime"
-    if lot["entrepot_id"] in idx.entrepot_alerts:
-        return "en_alerte"
-    return "conforme"
+def compute_status(batch: dict, idx: AlertIndex) -> str:
+    """The API only knows ok/expired; "in_alert" is derived from the active
+    alerts on the batch's warehouse."""
+    if batch["id"] in idx.expired_batch_ids:
+        return "expired"
+    if batch.get("warehouse_id") in idx.warehouse_alerts:
+        return "in_alert"
+    return "ok"
 
 
-def _to_odoo_datetime(iso_timestamp: str) -> str:
-    """Odoo XML-RPC attend "YYYY-MM-DD HH:MM:SS" en UTC naïf (pas de suffixe Z/offset)."""
+def to_odoo_datetime(iso_timestamp: str) -> str:
+    """Odoo XML-RPC expects "YYYY-MM-DD HH:MM:SS" in naive UTC."""
     dt = datetime.fromisoformat(iso_timestamp.replace("Z", "+00:00"))
     if dt.tzinfo is not None:
         dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def build_lot_vals(lot: dict, product_id: int, idx: AlertIndex) -> dict:
-    """Valeurs stock.lot à créer/écrire pour ce lot.
-
-    Les champs "dernière température/humidité/mesure" ne sont renseignés que si
-    l'entrepôt du lot a une mesure hors seuil active : le module ne réplique pas
-    l'historique complet des relevés IoT (hors périmètre de cette synchro), seulement
-    l'état déclenchant une alerte.
-    """
+def build_lot_vals(batch: dict, slug: str, product_id: int, idx: AlertIndex) -> dict:
+    """stock.lot values to create/write for this batch. Last temperature/humidity
+    are only filled when the warehouse has an active out-of-range reading."""
+    key = odoo_business_key(slug, batch["id"])
     vals = {
-        "name": odoo_business_key(lot["pays"], lot["id"]),
+        "name": key,
         "product_id": product_id,
-        "x_futurekawa_lot_id": odoo_business_key(lot["pays"], lot["id"]),
-        "x_futurekawa_pays": lot["pays"],
-        "x_futurekawa_exploitation": lot["exploitation"],
-        "x_futurekawa_entrepot_id": lot["entrepot_id"],
-        "x_futurekawa_date_stockage": lot["date_stockage"],
-        "x_futurekawa_statut": compute_statut(lot, idx),
+        "x_futurekawa_lot_id": key,
+        "x_futurekawa_pays": slug,
+        "x_futurekawa_exploitation": (batch.get("farm") or {}).get("name") or "",
+        "x_futurekawa_entrepot_id": str(batch.get("warehouse_id") or ""),
+        "x_futurekawa_date_stockage": to_odoo_datetime(batch["storage_date"]),
+        "x_futurekawa_statut": compute_status(batch, idx),
         "x_futurekawa_derniere_sync_le": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
     }
-    mesure_alert = idx.entrepot_alerts.get(lot["entrepot_id"])
-    if mesure_alert:
-        _, _, mesure = mesure_alert
-        vals["x_futurekawa_derniere_temperature"] = mesure["temperature"]
-        vals["x_futurekawa_derniere_humidite"] = mesure["humidity"]
-        vals["x_futurekawa_derniere_mesure_le"] = _to_odoo_datetime(mesure["timestamp"])
+    alert = idx.warehouse_alerts.get(batch.get("warehouse_id"))
+    if alert:
+        measurement = alert[2]
+        vals["x_futurekawa_derniere_temperature"] = measurement["temperature"]
+        vals["x_futurekawa_derniere_humidite"] = measurement["humidity"]
+        vals["x_futurekawa_derniere_mesure_le"] = to_odoo_datetime(measurement["timestamp"])
     return vals
 
 
-def alert_signature(lot: dict, idx: AlertIndex) -> str | None:
-    """Texte de l'alerte active sur ce lot, ou None si aucune.
-
-    sync.py compare cette signature à la dernière notifiée pour ce lot afin de ne
-    reposter une note/activité que si l'alerte a changé — sans quoi chaque cycle de
-    synchro (toutes les SYNC_INTERVAL_SECONDS) republierait le même message tant que
-    l'alerte reste active.
-    """
-    raisons = []
-    if lot["id"] in idx.expired_lot_ids:
-        raisons.append(idx.expired_lot_ids[lot["id"]])
-    mesure_alert = idx.entrepot_alerts.get(lot["entrepot_id"])
-    if mesure_alert:
-        raisons.append(mesure_alert[0])
-    return " / ".join(raisons) if raisons else None
+def alert_signature(batch: dict, idx: AlertIndex) -> str | None:
+    """Text of the active alert on this batch, or None. sync.py compares it to the
+    last one posted so the same note is not reposted every cycle."""
+    reasons = []
+    if batch["id"] in idx.expired_batch_ids:
+        reasons.append(idx.expired_batch_ids[batch["id"]])
+    alert = idx.warehouse_alerts.get(batch.get("warehouse_id"))
+    if alert:
+        reasons.append(alert[0])
+    return " / ".join(reasons) if reasons else None
 
 
-def build_chatter_body(lot: dict, idx: AlertIndex) -> str | None:
-    signature = alert_signature(lot, idx)
-    if signature is None:
-        return None
-    return f"Alerte FutureKawa : {signature}"
+def build_chatter_body(batch: dict, idx: AlertIndex) -> str | None:
+    signature = alert_signature(batch, idx)
+    return None if signature is None else f"FutureKawa alert: {signature}"
 
 
-def should_schedule_activity(lot: dict, idx: AlertIndex) -> bool:
-    """Activité planifiée seulement pour les cas les plus sévères : lot périmé, ou
-    mesure classée "critique" (cf. TIERS_ALERTE/MULTIPLICATEUR_CRITIQUE dans
-    api_futurekawa/app/services/alertes.py). Le tier "bas" reste une simple note."""
-    if lot["id"] in idx.expired_lot_ids:
+def should_schedule_activity(batch: dict, idx: AlertIndex) -> bool:
+    """An activity only for the most severe cases: expired batch or a "critical"
+    reading. A "low" reading stays a chatter note."""
+    if batch["id"] in idx.expired_batch_ids:
         return True
-    mesure_alert = idx.entrepot_alerts.get(lot["entrepot_id"])
-    return bool(mesure_alert and mesure_alert[1] == "critique")
+    alert = idx.warehouse_alerts.get(batch.get("warehouse_id"))
+    return bool(alert and alert[1] == "critical")
 
 
-# --- Sens descendant : Odoo -> FutureKawa --------------------------------
+# --- Downstream: Odoo -> FutureKawa ---------------------------------------
 #
-# La synchronisation était unidirectionnelle : une correction faite dans Odoo
-# (mauvaise exploitation saisie, lot déplacé d'entrepôt) était écrasée au cycle
-# suivant par la valeur FutureKawa. Les fonctions ci-dessous décident, pour un
-# enregistrement stock.lot donné, s'il a été modifié par un humain depuis notre
-# dernière écriture, et quels champs remonter.
-#
-# Seuls trois champs sont remontés. Les autres sont soit dérivés (statut,
-# relevés capteur), soit identifiants (pays, lot_id) : les laisser modifiables
-# depuis Odoo casserait la correspondance entre les deux systèmes.
+# A correction made in Odoo (wrong farm, batch moved to another warehouse) is
+# sent back to FutureKawa. Status, readings and identifiers are not: they are
+# derived or would break the link between the two systems.
 
-CHAMPS_REMONTES = {
-    "x_futurekawa_exploitation": "exploitation",
-    "x_futurekawa_entrepot_id": "entrepot_id",
-    "x_futurekawa_date_stockage": "date_stockage",
-}
-
-# Notre propre écriture met à jour write_date : sans marge, chaque lot poussé
-# serait aussitôt considéré comme modifié dans Odoo.
-TOLERANCE_ECRITURE_SECONDES = 5
+# Our own write bumps write_date: without a margin every pushed lot would look
+# edited in Odoo straight away.
+WRITE_TOLERANCE_SECONDS = 5
 
 
-def decoder_business_key(key: str) -> tuple[str, str] | None:
-    """'bresil:LOT-BR-001' -> ('bresil', 'LOT-BR-001'). None si la clé est inexploitable."""
-    pays, separateur, lot_id = (key or "").partition(":")
-    if not separateur or not pays or not lot_id:
-        return None
-    return pays, lot_id
-
-
-def _parse_odoo_datetime(valeur) -> datetime | None:
-    """Odoo renvoie 'YYYY-MM-DD HH:MM:SS' en UTC naïf, ou False si le champ est vide."""
-    if not valeur:
+def _parse_odoo_datetime(value) -> datetime | None:
+    """Odoo returns 'YYYY-MM-DD HH:MM:SS' naive UTC, or False when empty."""
+    if not value:
         return None
     try:
-        return datetime.strptime(str(valeur), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        return datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
 
 
-def modifie_dans_odoo(record: dict, tolerance_secondes: int = TOLERANCE_ECRITURE_SECONDES) -> bool:
-    """Vrai si l'enregistrement a été touché après notre dernière écriture.
-
-    C'est l'arbitrage de conflit : tant que write_date reste aligné sur
-    x_futurekawa_derniere_sync_le, la dernière modification vient de nous et
-    FutureKawa fait foi. Dès qu'un humain édite dans Odoo, write_date prend de
-    l'avance et c'est Odoo qui fait foi pour les champs remontés.
-    """
+def edited_in_odoo(record: dict, tolerance_seconds: int = WRITE_TOLERANCE_SECONDS) -> bool:
+    """True if the record was touched after our last write: from then on, Odoo
+    wins for the fields sent back."""
     write_date = _parse_odoo_datetime(record.get("write_date"))
     if write_date is None:
         return False
-    derniere_sync = _parse_odoo_datetime(record.get("x_futurekawa_derniere_sync_le"))
-    if derniere_sync is None:
-        # Jamais écrit par nous : l'enregistrement a été créé ou modifié à la main.
-        return True
-    return write_date > derniere_sync + timedelta(seconds=tolerance_secondes)
+    last_sync = _parse_odoo_datetime(record.get("x_futurekawa_derniere_sync_le"))
+    if last_sync is None:
+        return True  # never written by us
+    return write_date > last_sync + timedelta(seconds=tolerance_seconds)
 
 
-def champs_a_remonter(record: dict, lot: dict) -> dict:
-    """Champs Odoo qui diffèrent du lot FutureKawa, nommés comme l'API FutureKawa.
+def fields_to_send_back(record: dict, batch: dict, farms_by_name: dict[str, int]) -> dict:
+    """PATCH body for FutureKawa (API field names), {} if nothing differs.
 
-    Retourne un dict vide s'il n'y a rien à remonter — l'appelant ne doit alors
-    émettre aucun PATCH.
+    The farm is edited by name in Odoo but referenced by id in FutureKawa: an
+    unknown farm name is ignored rather than created. An emptied Odoo field is
+    never propagated as a deletion.
     """
-    ecart = {}
-    for champ_odoo, champ_fk in CHAMPS_REMONTES.items():
-        valeur = record.get(champ_odoo)
-        if valeur is False or valeur is None or valeur == "":
-            continue  # champ vidé dans Odoo : on ne propage pas un effacement
-        if champ_fk == "date_stockage":
-            valeur = str(valeur)[:10]
-        if str(valeur) != str(lot.get(champ_fk)):
-            ecart[champ_fk] = valeur
-    return ecart
+    diff = {}
+    farm_name = record.get("x_futurekawa_exploitation")
+    current_farm = (batch.get("farm") or {}).get("name")
+    if farm_name and farm_name != current_farm and farm_name in farms_by_name:
+        diff["farm_id"] = farms_by_name[farm_name]
+
+    warehouse = str(record.get("x_futurekawa_entrepot_id") or "").strip()
+    if warehouse.isdigit() and int(warehouse) != batch.get("warehouse_id"):
+        diff["warehouse_id"] = int(warehouse)
+
+    storage = _parse_odoo_datetime(record.get("x_futurekawa_date_stockage"))
+    if storage is not None:
+        current = datetime.fromisoformat(batch["storage_date"].replace("Z", "+00:00"))
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        if abs((storage - current).total_seconds()) >= 1:
+            diff["storage_date"] = storage.isoformat()
+    return diff

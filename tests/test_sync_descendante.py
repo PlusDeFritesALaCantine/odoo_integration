@@ -1,23 +1,22 @@
-"""Synchronisation descendante : Odoo -> FutureKawa.
+"""Downstream sync: Odoo -> FutureKawa.
 
-La synchro était unidirectionnelle : une correction saisie dans Odoo était
-écrasée au cycle suivant par la valeur FutureKawa. Ces tests verrouillent
-l'arbitrage par horodatage et le fait qu'aucun PATCH inutile ne part.
+Locks the timestamp arbitration and the rule that no useless PATCH is sent.
 """
+import json
 
 import httpx
 import pytest
 import respx
 
 from app import config, sync
-from app.mapping import champs_a_remonter, decoder_business_key, modifie_dans_odoo
-from tests.fakes import FakeOdooCommon, FakeOdooObject
-from tests.test_sync import BACKEND_URL, PRODUCT_CODE, make_factory, mock_pays
+from app.mapping import decode_business_key, edited_in_odoo, fields_to_send_back
+from tests.data import BACKEND_URL, batch, mock_countries
+from tests.fakes import FakeOdooObject
+from tests.test_sync import PRODUCT_CODE, make_factory
 
-LOT = {
-    "id": "L1", "pays": "bresil", "exploitation": "Fazenda X",
-    "entrepot_id": "e1", "date_stockage": "2026-05-19", "statut": "conforme",
-}
+LOT = batch(1)
+FARMS = {"Fazenda X": 1, "Fazenda Corrigee": 3}
+PATCH_URL = f"{BACKEND_URL}/countries/1/batches/1"
 
 
 @pytest.fixture(autouse=True)
@@ -30,12 +29,12 @@ def patch_config(monkeypatch):
     sync._derniere_alerte_notifiee.clear()
 
 
-def _seed_lot_odoo(obj, *, exploitation="Fazenda X", entrepot="e1",
-                   date_stockage="2026-05-19", write_date, derniere_sync):
+def _seed_lot_odoo(obj, *, exploitation="Fazenda X", entrepot="1",
+                   date_stockage="2026-05-19 00:00:00", write_date, derniere_sync):
     obj.seed("stock.lot", 500, {
-        "name": "bresil:L1",
-        "x_futurekawa_lot_id": "bresil:L1",
-        "x_futurekawa_pays": "bresil",
+        "name": "brazil:1",
+        "x_futurekawa_lot_id": "brazil:1",
+        "x_futurekawa_pays": "brazil",
         "x_futurekawa_exploitation": exploitation,
         "x_futurekawa_entrepot_id": entrepot,
         "x_futurekawa_date_stockage": date_stockage,
@@ -45,7 +44,7 @@ def _seed_lot_odoo(obj, *, exploitation="Fazenda X", entrepot="e1",
 
 
 class TestArbitrageHorodatage:
-    """modifie_dans_odoo() décide qui fait foi. C'est le cœur de la règle."""
+    """edited_in_odoo() décide qui fait foi. C'est le cœur de la règle."""
 
     def test_notre_propre_ecriture_ne_compte_pas(self):
         record = {
@@ -53,56 +52,52 @@ class TestArbitrageHorodatage:
             "x_futurekawa_derniere_sync_le": "2026-09-19 10:00:00",
         }
         # 2 secondes d'écart : c'est notre write qui a bougé write_date.
-        assert modifie_dans_odoo(record) is False
+        assert edited_in_odoo(record) is False
 
     def test_edition_humaine_posterieure(self):
         record = {
             "write_date": "2026-09-19 11:30:00",
             "x_futurekawa_derniere_sync_le": "2026-09-19 10:00:00",
         }
-        assert modifie_dans_odoo(record) is True
+        assert edited_in_odoo(record) is True
 
     def test_jamais_synchronise_compte_comme_modifie(self):
         record = {"write_date": "2026-09-19 11:30:00", "x_futurekawa_derniere_sync_le": False}
-        assert modifie_dans_odoo(record) is True
+        assert edited_in_odoo(record) is True
 
     def test_sans_write_date_on_ne_remonte_rien(self):
-        assert modifie_dans_odoo({"write_date": False}) is False
+        assert edited_in_odoo({"write_date": False}) is False
 
 
 class TestChampsRemontes:
-    def test_seuls_les_champs_differents_remontent(self):
-        record = {
-            "x_futurekawa_exploitation": "Fazenda Corrigee",
-            "x_futurekawa_entrepot_id": "e1",
-            "x_futurekawa_date_stockage": "2026-05-19",
-        }
-        assert champs_a_remonter(record, LOT) == {"exploitation": "Fazenda Corrigee"}
+    SAME = {"x_futurekawa_exploitation": "Fazenda X", "x_futurekawa_entrepot_id": "1",
+            "x_futurekawa_date_stockage": "2026-05-19 00:00:00"}
 
-    def test_aucun_ecart_ne_produit_aucun_champ(self):
-        record = {
-            "x_futurekawa_exploitation": "Fazenda X",
-            "x_futurekawa_entrepot_id": "e1",
-            "x_futurekawa_date_stockage": "2026-05-19",
-        }
-        assert champs_a_remonter(record, LOT) == {}
+    def test_only_differing_fields_are_sent_back_with_api_names(self):
+        record = {**self.SAME, "x_futurekawa_exploitation": "Fazenda Corrigee"}
+        assert fields_to_send_back(record, LOT, FARMS) == {"farm_id": 3}
+        record = {**self.SAME, "x_futurekawa_entrepot_id": "2",
+                  "x_futurekawa_date_stockage": "2026-05-20 00:00:00"}
+        assert fields_to_send_back(record, LOT, FARMS) == {
+            "warehouse_id": 2, "storage_date": "2026-05-20T00:00:00+00:00"}
 
-    def test_un_champ_vide_dans_odoo_n_efface_pas_futurekawa(self):
-        record = {"x_futurekawa_exploitation": False, "x_futurekawa_entrepot_id": "e2"}
-        assert champs_a_remonter(record, LOT) == {"entrepot_id": "e2"}
+    def test_no_difference_no_field(self):
+        assert fields_to_send_back(self.SAME, LOT, FARMS) == {}
 
-    def test_le_statut_et_les_releves_ne_sont_jamais_remontes(self):
-        record = {
-            "x_futurekawa_statut": "conforme",
-            "x_futurekawa_derniere_temperature": 12.0,
-            "x_futurekawa_exploitation": "Fazenda X",
-        }
-        assert champs_a_remonter(record, LOT) == {}
+    def test_empty_or_unknown_values_are_not_propagated(self):
+        record = {"x_futurekawa_exploitation": False, "x_futurekawa_entrepot_id": "",
+                  "x_futurekawa_date_stockage": False}
+        assert fields_to_send_back(record, LOT, FARMS) == {}
+        assert fields_to_send_back({"x_futurekawa_exploitation": "Inconnue"}, LOT, FARMS) == {}
+        assert fields_to_send_back({"x_futurekawa_entrepot_id": "entrepot-x"}, LOT, FARMS) == {}
 
-    def test_decodage_de_la_cle_metier(self):
-        assert decoder_business_key("bresil:LOT-BR-001") == ("bresil", "LOT-BR-001")
-        assert decoder_business_key("sans-separateur") is None
-        assert decoder_business_key("") is None
+    def test_status_and_readings_are_never_sent_back(self):
+        record = {**self.SAME, "x_futurekawa_statut": "ok", "x_futurekawa_derniere_temperature": 12.0}
+        assert fields_to_send_back(record, LOT, FARMS) == {}
+
+    def test_business_key_decoding(self):
+        assert decode_business_key("brazil:1") == ("brazil", 1)
+        assert decode_business_key("sans-separateur") is None
 
 
 class TestPasseDescendante:
@@ -112,27 +107,24 @@ class TestPasseDescendante:
         _seed_lot_odoo(obj, exploitation="Fazenda Corrigee",
                        write_date="2026-09-19 11:30:00",
                        derniere_sync="2026-09-19 10:00:00")
-        mock_pays(["bresil"], {"bresil": [dict(LOT)]})
-        patch_route = respx.patch(f"{BACKEND_URL}/pays/bresil/lots/L1").mock(
-            return_value=httpx.Response(200, json={**LOT, "exploitation": "Fazenda Corrigee"})
+        mock_countries(["brazil"], {"brazil": [dict(LOT)]})
+        patch_route = respx.patch(PATCH_URL).mock(
+            return_value=httpx.Response(200, json=batch(1, farm=(3, "Fazenda Corrigee")))
         )
 
         rapport = sync.run_sync(dry_run=False, odoo_client_factory=make_factory(obj))
 
         assert rapport.per_pays[0].lots_remontes == 1
         assert patch_route.called
-        import json
-        assert json.loads(patch_route.calls[0].request.content) == {
-            "exploitation": "Fazenda Corrigee"
-        }
+        assert json.loads(patch_route.calls[0].request.content) == {"farm_id": 3}
 
     @respx.mock
     def test_aucun_patch_si_rien_n_a_change(self):
         obj = FakeOdooObject()
         _seed_lot_odoo(obj, write_date="2026-09-19 11:30:00",
                        derniere_sync="2026-09-19 10:00:00")
-        mock_pays(["bresil"], {"bresil": [dict(LOT)]})
-        patch_route = respx.patch(f"{BACKEND_URL}/pays/bresil/lots/L1")
+        mock_countries(["brazil"], {"brazil": [dict(LOT)]})
+        patch_route = respx.patch(PATCH_URL)
 
         rapport = sync.run_sync(dry_run=False, odoo_client_factory=make_factory(obj))
 
@@ -145,8 +137,8 @@ class TestPasseDescendante:
         _seed_lot_odoo(obj, exploitation="Fazenda Corrigee",
                        write_date="2026-09-19 10:00:02",
                        derniere_sync="2026-09-19 10:00:00")
-        mock_pays(["bresil"], {"bresil": [dict(LOT)]})
-        patch_route = respx.patch(f"{BACKEND_URL}/pays/bresil/lots/L1")
+        mock_countries(["brazil"], {"brazil": [dict(LOT)]})
+        patch_route = respx.patch(PATCH_URL)
 
         rapport = sync.run_sync(dry_run=False, odoo_client_factory=make_factory(obj))
 
@@ -156,11 +148,11 @@ class TestPasseDescendante:
     @respx.mock
     def test_dry_run_compte_sans_ecrire(self):
         obj = FakeOdooObject()
-        _seed_lot_odoo(obj, entrepot="e-corrige",
+        _seed_lot_odoo(obj, entrepot="2",
                        write_date="2026-09-19 11:30:00",
                        derniere_sync="2026-09-19 10:00:00")
-        mock_pays(["bresil"], {"bresil": [dict(LOT)]})
-        patch_route = respx.patch(f"{BACKEND_URL}/pays/bresil/lots/L1")
+        mock_countries(["brazil"], {"brazil": [dict(LOT)]})
+        patch_route = respx.patch(PATCH_URL)
 
         rapport = sync.run_sync(dry_run=True, odoo_client_factory=make_factory(obj))
 
@@ -171,14 +163,14 @@ class TestPasseDescendante:
     def test_lot_present_dans_odoo_mais_inconnu_de_futurekawa_est_ignore(self):
         obj = FakeOdooObject()
         obj.seed("stock.lot", 501, {
-            "name": "bresil:FANTOME",
-            "x_futurekawa_lot_id": "bresil:FANTOME",
-            "x_futurekawa_pays": "bresil",
+            "name": "brazil:99",
+            "x_futurekawa_lot_id": "brazil:99",
+            "x_futurekawa_pays": "brazil",
             "x_futurekawa_exploitation": "Inventee",
             "write_date": "2026-09-19 11:30:00",
             "x_futurekawa_derniere_sync_le": "2026-09-19 10:00:00",
         })
-        mock_pays(["bresil"], {"bresil": [dict(LOT)]})
+        mock_countries(["brazil"], {"brazil": [dict(LOT)]})
 
         rapport = sync.run_sync(dry_run=False, odoo_client_factory=make_factory(obj))
 
@@ -192,8 +184,8 @@ class TestPasseDescendante:
         _seed_lot_odoo(obj, exploitation="Fazenda Corrigee",
                        write_date="2026-09-19 11:30:00",
                        derniere_sync="2026-09-19 10:00:00")
-        mock_pays(["bresil"], {"bresil": [dict(LOT)]})
-        respx.patch(f"{BACKEND_URL}/pays/bresil/lots/L1").mock(
+        mock_countries(["brazil"], {"brazil": [dict(LOT)]})
+        respx.patch(PATCH_URL).mock(
             return_value=httpx.Response(404, json={"detail": "Lot introuvable"})
         )
 
@@ -212,9 +204,9 @@ class TestPasseDescendante:
         _seed_lot_odoo(obj, exploitation="Fazenda Corrigee",
                        write_date="2026-09-19 11:30:00",
                        derniere_sync="2026-09-19 10:00:00")
-        mock_pays(["bresil"], {"bresil": [dict(LOT)]})
-        respx.patch(f"{BACKEND_URL}/pays/bresil/lots/L1").mock(
-            return_value=httpx.Response(200, json={**LOT, "exploitation": "Fazenda Corrigee"})
+        mock_countries(["brazil"], {"brazil": [dict(LOT)]})
+        respx.patch(PATCH_URL).mock(
+            return_value=httpx.Response(200, json=batch(1, farm=(3, "Fazenda Corrigee")))
         )
 
         sync.run_sync(dry_run=False, odoo_client_factory=make_factory(obj))

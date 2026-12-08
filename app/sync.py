@@ -11,12 +11,13 @@ from . import config
 from .futurekawa_client import FuturekawaClient
 from .mapping import (
     alert_signature,
-    champs_a_remonter,
-    decoder_business_key,
-    modifie_dans_odoo,
     build_chatter_body,
     build_lot_vals,
-    index_alertes,
+    country_slug,
+    decode_business_key,
+    edited_in_odoo,
+    fields_to_send_back,
+    index_alerts,
     odoo_business_key,
     should_schedule_activity,
 )
@@ -137,28 +138,30 @@ def _run_sync_locked(dry_run, odoo_client_factory) -> SyncReport:
         config.BACKEND_FUTUREKAWA_URL, config.BACKEND_FUTUREKAWA_TIMEOUT_SECONDS
     )
     try:
-        pays_liste = fk_client.fetch_pays()
+        countries = fk_client.fetch_countries()
     except httpx.HTTPError as exc:
         logger.error("Synchronisation annulée : backend_futurekawa injoignable : %s", exc)
         report.fatal_error = f"backend_futurekawa injoignable : {exc}"
         report.finished_at = datetime.now(timezone.utc)
         return report
 
-    for entry in pays_liste:
-        result = _sync_pays(fk_client, odoo, entry["nom"], product_id, effective_dry_run, activity_user_id)
+    for entry in countries:
+        result = _sync_pays(fk_client, odoo, entry["id"], product_id, effective_dry_run, activity_user_id)
         report.per_pays.append(result)
 
     report.finished_at = datetime.now(timezone.utc)
     return report
 
 
-def _sync_pays(fk_client, odoo, pays, product_id, dry_run, activity_user_id) -> PaysSyncResult:
-    result = PaysSyncResult(pays=pays)
+def _sync_pays(fk_client, odoo, country_id, product_id, dry_run, activity_user_id) -> PaysSyncResult:
+    result = PaysSyncResult(pays=str(country_id))
     try:
-        lots = fk_client.fetch_lots(pays)
-        alertes = fk_client.fetch_alertes(pays)
+        pays = country_slug(fk_client.fetch_country(country_id)["name"])
+        result.pays = pays
+        lots = fk_client.fetch_batches(country_id)
+        alertes = fk_client.fetch_alerts(country_id)
     except httpx.HTTPError as exc:
-        logger.warning("Pays '%s' indisponible côté backend_futurekawa : %s", pays, exc)
+        logger.warning("Pays %s indisponible côté backend_futurekawa : %s", country_id, exc)
         result.status = "indisponible"
         return result
 
@@ -167,16 +170,16 @@ def _sync_pays(fk_client, odoo, pays, product_id, dry_run, activity_user_id) -> 
     # sinon on écraserait la saisie humaine à chaque cycle.
     lots_par_id = {lot["id"]: lot for lot in lots}
     try:
-        _sync_descendante(fk_client, odoo, pays, lots_par_id, dry_run, result)
+        _sync_descendante(fk_client, odoo, country_id, pays, lots_par_id, dry_run, result)
     except (OdooConnectionError, OdooRpcError, httpx.HTTPError) as exc:
         message = f"Remontée Odoo -> FutureKawa ({pays}) : {exc}"
         logger.error(message)
         result.erreurs.append(message)
 
-    idx = index_alertes(alertes)
+    idx = index_alerts(alertes)
     for lot in lots:
         try:
-            _sync_lot(odoo, lot, idx, product_id, dry_run, activity_user_id, result)
+            _sync_lot(odoo, lot, pays, idx, product_id, dry_run, activity_user_id, result)
         except (OdooConnectionError, OdooRpcError) as exc:
             message = f"Lot {lot.get('id')} ({pays}) : {exc}"
             logger.error(message)
@@ -194,7 +197,7 @@ CHAMPS_LUS_POUR_REMONTEE = [
 ]
 
 
-def _sync_descendante(fk_client, odoo, pays, lots_par_id, dry_run, result: PaysSyncResult) -> None:
+def _sync_descendante(fk_client, odoo, country_id, pays, lots_par_id, dry_run, result: PaysSyncResult) -> None:
     """Odoo -> FutureKawa : remonte les corrections saisies dans l'ERP.
 
     Ne remonte que les enregistrements dont write_date dépasse notre dernière
@@ -214,18 +217,21 @@ def _sync_descendante(fk_client, odoo, pays, lots_par_id, dry_run, result: PaysS
         CHAMPS_LUS_POUR_REMONTEE,
     )
 
+    farms_by_name = None
     for record in records:
-        decode = decoder_business_key(record.get("x_futurekawa_lot_id") or "")
+        decode = decode_business_key(record.get("x_futurekawa_lot_id") or "")
         if decode is None:
             continue
         _, lot_id = decode
         lot = lots_par_id.get(lot_id)
         if lot is None:
             continue
-        if not modifie_dans_odoo(record):
+        if not edited_in_odoo(record):
             continue
+        if farms_by_name is None:
+            farms_by_name = {f["name"]: f["id"] for f in fk_client.fetch_farms(country_id) if f.get("name")}
 
-        ecart = champs_a_remonter(record, lot)
+        ecart = fields_to_send_back(record, lot, farms_by_name)
         if not ecart:
             continue
 
@@ -234,17 +240,17 @@ def _sync_descendante(fk_client, odoo, pays, lots_par_id, dry_run, result: PaysS
             result.lots_remontes += 1
             continue
 
-        fk_client.patch_lot(pays, lot_id, ecart)
+        updated = fk_client.patch_batch(country_id, lot_id, ecart)
         # La passe montante qui suit doit repartir des valeurs à jour, sinon elle
         # réécrirait immédiatement l'ancienne valeur dans Odoo.
-        lot.update(ecart)
+        lot.update(updated)
         result.lots_remontes += 1
         logger.info("Remontée Odoo -> FutureKawa : %s:%s %s", pays, lot_id, ecart)
 
 
-def _sync_lot(odoo, lot, idx, product_id, dry_run, activity_user_id, result: PaysSyncResult) -> None:
-    key = odoo_business_key(lot["pays"], lot["id"])
-    vals = build_lot_vals(lot, product_id, idx)
+def _sync_lot(odoo, lot, pays, idx, product_id, dry_run, activity_user_id, result: PaysSyncResult) -> None:
+    key = odoo_business_key(pays, lot["id"])
+    vals = build_lot_vals(lot, pays, product_id, idx)
 
     existing = odoo.search_read("stock.lot", [["x_futurekawa_lot_id", "=", key]], ["id"], limit=1)
 

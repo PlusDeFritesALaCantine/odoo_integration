@@ -1,36 +1,40 @@
 from __future__ import annotations
+
 import httpx
 
+
 class FuturekawaClient:
+    """Synchronous HTTP client to backend_futurekawa (countries identified by id).
+
+    HTTP errors are left to propagate: sync.py needs them to tell an unavailable
+    country from a mapping error.
+    """
+
     def __init__(self, base_url: str, timeout: float = 5.0):
-        self.base_url = base_url
+        self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-    def _get(self, path: str) -> object:
+    def _request(self, method: str, path: str, json: dict | None = None) -> object:
         with httpx.Client(timeout=self.timeout) as client:
-            response = client.get(f"{self.base_url}{path}")
+            response = client.request(method, f"{self.base_url}{path}", json=json)
             response.raise_for_status()
             return response.json()
 
-    def fetch_pays(self) -> list[dict]:
-        return self._get("/pays")
+    def fetch_countries(self) -> list[dict]:
+        return self._request("GET", "/countries")
 
-    def fetch_lots(self, pays: str) -> list[dict]:
-        return self._get(f"/pays/{pays}/lots")
+    def fetch_country(self, country_id: int) -> dict:
+        return self._request("GET", f"/countries/{country_id}/parameters")
 
-    def fetch_alertes(self, pays: str) -> dict:
-        return self._get(f"/pays/{pays}/alertes")
+    def fetch_batches(self, country_id: int) -> list[dict]:
+        return self._request("GET", f"/countries/{country_id}/batches")
 
-    def patch_lot(self, pays: str, lot_id: str, champs: dict) -> dict:
-        """Remonte vers FutureKawa une correction faite dans Odoo.
+    def fetch_alerts(self, country_id: int) -> dict:
+        return self._request("GET", f"/countries/{country_id}/alerts")
 
-        PATCH et non PUT : l'API pays fusionne les champs fournis (exclude_unset)
-        au lieu de remplacer le lot. Envoyer un PUT partiel viderait les champs
-        absents de la charge utile.
-        """
-        with httpx.Client(timeout=self.timeout) as client:
-            response = client.patch(
-                f"{self.base_url}/pays/{pays}/lots/{lot_id}", json=champs
-            )
-            response.raise_for_status()
-            return response.json()
+    def fetch_farms(self, country_id: int) -> list[dict]:
+        return self._request("GET", f"/countries/{country_id}/farms")
+
+    def patch_batch(self, country_id: int, batch_id: int, fields: dict) -> dict:
+        """PATCH, not PUT: the API merges the supplied fields (exclude_unset)."""
+        return self._request("PATCH", f"/countries/{country_id}/batches/{batch_id}", json=fields)
