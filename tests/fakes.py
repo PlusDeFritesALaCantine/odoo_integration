@@ -131,6 +131,9 @@ def _match_domain(vals: dict, domain: list) -> bool:
         if op == "in":
             if vals.get(champ) not in valeur:
                 return False
+        elif op == "=like":  # only the trailing-% prefix form used by sync.py
+            if not str(vals.get(champ) or "").startswith(valeur.rstrip("%")):
+                return False
         elif op == "=":
             if vals.get(champ) != valeur:
                 return False

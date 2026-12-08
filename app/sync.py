@@ -13,7 +13,6 @@ from .mapping import (
     alert_signature,
     build_chatter_body,
     build_lot_vals,
-    country_slug,
     decode_business_key,
     edited_in_odoo,
     fields_to_send_back,
@@ -156,7 +155,7 @@ def _run_sync_locked(dry_run, odoo_client_factory) -> SyncReport:
 def _sync_pays(fk_client, odoo, country_id, product_id, dry_run, activity_user_id) -> PaysSyncResult:
     result = PaysSyncResult(pays=str(country_id))
     try:
-        pays = country_slug(fk_client.fetch_country(country_id)["name"])
+        pays = fk_client.fetch_country(country_id)["name"]
         result.pays = pays
         lots = fk_client.fetch_batches(country_id)
         alertes = fk_client.fetch_alerts(country_id)
@@ -179,7 +178,7 @@ def _sync_pays(fk_client, odoo, country_id, product_id, dry_run, activity_user_i
     idx = index_alerts(alertes)
     for lot in lots:
         try:
-            _sync_lot(odoo, lot, pays, idx, product_id, dry_run, activity_user_id, result)
+            _sync_lot(odoo, lot, country_id, pays, idx, product_id, dry_run, activity_user_id, result)
         except (OdooConnectionError, OdooRpcError) as exc:
             message = f"Lot {lot.get('id')} ({pays}) : {exc}"
             logger.error(message)
@@ -213,7 +212,7 @@ def _sync_descendante(fk_client, odoo, country_id, pays, lots_par_id, dry_run, r
 
     records = odoo.search_read(
         "stock.lot",
-        [["x_futurekawa_pays", "=", pays]],
+        [["x_futurekawa_lot_id", "=like", f"{country_id}:%"]],
         CHAMPS_LUS_POUR_REMONTEE,
     )
 
@@ -222,7 +221,9 @@ def _sync_descendante(fk_client, odoo, country_id, pays, lots_par_id, dry_run, r
         decode = decode_business_key(record.get("x_futurekawa_lot_id") or "")
         if decode is None:
             continue
-        _, lot_id = decode
+        record_country, lot_id = decode
+        if record_country != country_id:
+            continue
         lot = lots_par_id.get(lot_id)
         if lot is None:
             continue
@@ -248,9 +249,9 @@ def _sync_descendante(fk_client, odoo, country_id, pays, lots_par_id, dry_run, r
         logger.info("Remontée Odoo -> FutureKawa : %s:%s %s", pays, lot_id, ecart)
 
 
-def _sync_lot(odoo, lot, pays, idx, product_id, dry_run, activity_user_id, result: PaysSyncResult) -> None:
-    key = odoo_business_key(pays, lot["id"])
-    vals = build_lot_vals(lot, pays, product_id, idx)
+def _sync_lot(odoo, lot, country_id, pays, idx, product_id, dry_run, activity_user_id, result: PaysSyncResult) -> None:
+    key = odoo_business_key(country_id, lot["id"])
+    vals = build_lot_vals(lot, country_id, pays, product_id, idx)
 
     existing = odoo.search_read("stock.lot", [["x_futurekawa_lot_id", "=", key]], ["id"], limit=1)
 

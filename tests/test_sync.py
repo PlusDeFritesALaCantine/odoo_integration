@@ -55,8 +55,8 @@ def test_premiere_synchro_cree_les_lots():
     assert report.fatal_error is None
     assert report.product_id == 100
     resultats = {r.pays: r for r in report.per_pays}
-    assert resultats["brazil"].lots_crees == 1
-    assert resultats["ecuador"].lots_crees == 1
+    assert resultats["Brazil"].lots_crees == 1
+    assert resultats["Ecuador"].lots_crees == 1
     assert len(obj._store["stock.lot"]) == 2
 
 
@@ -99,8 +99,8 @@ def test_pays_indisponible_n_empeche_pas_les_autres():
     report = sync.run_sync(dry_run=False, odoo_client_factory=factory)
 
     resultats = {r.pays: r for r in report.per_pays}
-    assert resultats["brazil"].status == "ok"
-    assert resultats["brazil"].lots_crees == 1
+    assert resultats["Brazil"].status == "ok"
+    assert resultats["Brazil"].lots_crees == 1
     assert resultats["2"].status == "indisponible"  # name unknown when unreachable
 
 
@@ -238,3 +238,16 @@ def test_synchro_deja_en_cours_ne_bloque_pas():
         assert report.fatal_error == "Une synchronisation est déjà en cours"
     finally:
         sync._sync_lock.release()
+
+@respx.mock
+def test_renaming_a_country_does_not_duplicate_its_lots():
+    obj = FakeOdooObject()
+    factory = make_factory(obj)
+    obj.seed("stock.lot", 900, {"name": "1:1", "x_futurekawa_lot_id": "1:1", "x_futurekawa_pays": "Old name"})
+    mock_countries(["brazil"], {"brazil": [LOT_BRESIL]})
+
+    report = sync.run_sync(dry_run=False, odoo_client_factory=factory)
+
+    assert report.per_pays[0].lots_crees == 0
+    assert report.per_pays[0].lots_mis_a_jour == 1
+    assert obj._store["stock.lot"][900]["x_futurekawa_pays"] == "Brazil"

@@ -12,28 +12,23 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 
-def country_slug(name: str) -> str:
-    """'Brazil' -> 'brazil'. Countries have no slug column: the Odoo key uses
-    the lower-cased country name."""
-    return (name or "").strip().lower()
-
-
-def odoo_business_key(slug: str, batch_id: int) -> str:
+def odoo_business_key(country_id: int, batch_id: int) -> str:
     """Unique key across countries, used as stock.lot name + x_futurekawa_lot_id.
 
-    stock.lot enforces unique(product_id, company_id, name) and every batch
-    shares the same "green coffee" product: prefixing with the country keeps two
-    countries' batch #1 apart.
+    Built from ids only, so renaming a country never changes it. stock.lot
+    enforces unique(product_id, company_id, name) and every batch shares the
+    same "green coffee" product: the country prefix keeps two countries' batch
+    #1 apart when each country has its own API/database.
     """
-    return f"{slug}:{batch_id}"
+    return f"{country_id}:{batch_id}"
 
 
-def decode_business_key(key: str) -> tuple[str, int] | None:
-    """'brazil:1' -> ('brazil', 1). None if the key is not usable."""
-    slug, sep, raw_id = (key or "").partition(":")
-    if not sep or not slug or not raw_id.isdigit():
+def decode_business_key(key: str) -> tuple[int, int] | None:
+    """'1:7' -> (1, 7). None if the key is not usable."""
+    country, sep, batch = (key or "").partition(":")
+    if not sep or not country.isdigit() or not batch.isdigit():
         return None
-    return slug, int(raw_id)
+    return int(country), int(batch)
 
 
 @dataclass
@@ -76,15 +71,15 @@ def to_odoo_datetime(iso_timestamp: str) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def build_lot_vals(batch: dict, slug: str, product_id: int, idx: AlertIndex) -> dict:
+def build_lot_vals(batch: dict, country_id: int, country_name: str, product_id: int, idx: AlertIndex) -> dict:
     """stock.lot values to create/write for this batch. Last temperature/humidity
     are only filled when the warehouse has an active out-of-range reading."""
-    key = odoo_business_key(slug, batch["id"])
+    key = odoo_business_key(country_id, batch["id"])
     vals = {
         "name": key,
         "product_id": product_id,
         "x_futurekawa_lot_id": key,
-        "x_futurekawa_pays": slug,
+        "x_futurekawa_pays": country_name,  # display only, never used to match
         "x_futurekawa_exploitation": (batch.get("farm") or {}).get("name") or "",
         "x_futurekawa_entrepot_id": str(batch.get("warehouse_id") or ""),
         "x_futurekawa_date_stockage": to_odoo_datetime(batch["storage_date"]),

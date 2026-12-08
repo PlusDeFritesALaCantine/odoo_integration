@@ -32,9 +32,9 @@ def patch_config(monkeypatch):
 def _seed_lot_odoo(obj, *, exploitation="Fazenda X", entrepot="1",
                    date_stockage="2026-05-19 00:00:00", write_date, derniere_sync):
     obj.seed("stock.lot", 500, {
-        "name": "brazil:1",
-        "x_futurekawa_lot_id": "brazil:1",
-        "x_futurekawa_pays": "brazil",
+        "name": "1:1",
+        "x_futurekawa_lot_id": "1:1",
+        "x_futurekawa_pays": "Brazil",
         "x_futurekawa_exploitation": exploitation,
         "x_futurekawa_entrepot_id": entrepot,
         "x_futurekawa_date_stockage": date_stockage,
@@ -96,7 +96,7 @@ class TestChampsRemontes:
         assert fields_to_send_back(record, LOT, FARMS) == {}
 
     def test_business_key_decoding(self):
-        assert decode_business_key("brazil:1") == ("brazil", 1)
+        assert decode_business_key("1:1") == (1, 1)
         assert decode_business_key("sans-separateur") is None
 
 
@@ -163,9 +163,9 @@ class TestPasseDescendante:
     def test_lot_present_dans_odoo_mais_inconnu_de_futurekawa_est_ignore(self):
         obj = FakeOdooObject()
         obj.seed("stock.lot", 501, {
-            "name": "brazil:99",
-            "x_futurekawa_lot_id": "brazil:99",
-            "x_futurekawa_pays": "brazil",
+            "name": "1:99",
+            "x_futurekawa_lot_id": "1:99",
+            "x_futurekawa_pays": "Brazil",
             "x_futurekawa_exploitation": "Inventee",
             "write_date": "2026-09-19 11:30:00",
             "x_futurekawa_derniere_sync_le": "2026-09-19 10:00:00",
